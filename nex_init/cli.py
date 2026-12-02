@@ -22,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("sync", help="Scan workspace and materialize all missing/drifted __init__.py and .pyi stubs.")
     s.add_argument("target", nargs="?", default=".", help="Target directory root (default: current directory).")
     s.add_argument("--check", action="store_true", help="Dry-run audit; exit non-zero if drift is detected.")
+    s.add_argument("--strict", action="store_true", help="Also enforce <=150 LOC orchestrator ceiling and proxy bindings.")
 
     w = sub.add_parser("watch", help="Start background daemon to synthesize __init__.py files as soon as directories/files are created.")
     w.add_argument("target", nargs="?", default=".", help="Target directory root to watch.")
@@ -39,12 +40,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "sync":
         drift_count, fixed_count = _core.sync_workspace(target_path, check_only=args.check)
+        violations = _core.audit_orchestrator_ceilings(target_path) if args.strict else []
         if args.check:
-            if drift_count > 0:
-                sys.stdout.write(f"[DRIFT DETECTED] {drift_count} package boundary files require synchronization.\n")
+            if drift_count > 0 or violations:
+                for v in violations:
+                    sys.stderr.write(f"[RCTI VIOLATION] {v}\n")
+                sys.stdout.write(f"[DRIFT DETECTED] {drift_count} router(s), {len(violations)} orchestrator violation(s).\n")
                 return 1
             sys.stdout.write("[VERIFIED] Workspace RCTI v3.0 package topology is 100% synchronized.\n")
             return 0
+        if violations:
+            for v in violations:
+                sys.stderr.write(f"[RCTI VIOLATION] {v}\n")
+            return 1
         sys.stdout.write(f"[DONE] Successfully synchronized workspace ({fixed_count} files written/healed).\n")
         return 0
 

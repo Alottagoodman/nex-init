@@ -1,6 +1,7 @@
 """
-router.py - Universal Dynamic AST Engine for nex_init.
-Lightweight, stdlib-only runtime executing PEP 562 proxies, stat-digest caching, and lazy loading.
+router.py - Universal Dynamic AST Engine for nex_init (RCTI v3.0).
+Lightweight, stdlib-only runtime executing PEP 562 proxies, stat-digest caching,
+merged parent .pyi stub synthesis, Nuitka fallback, and lazy loading.
 """
 from __future__ import annotations
 
@@ -117,6 +118,82 @@ def _extract_module_public_symbols(py_file: Path) -> Tuple[List[str], str]:
     public_list = explicit_all if explicit_all is not None else symbols
     sig_hash = hashlib.sha256("|".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
     return public_list, sig_hash
+
+
+def _stubify_func(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    node = copy.deepcopy(fn_node)
+    kept_decs: List[ast.expr] = []
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id in ("staticmethod", "classmethod", "property"):
+            kept_decs.append(dec)
+    node.decorator_list = kept_decs
+    node.args.defaults = [ast.Constant(value=Ellipsis) for _ in node.args.defaults]
+    node.args.kw_defaults = [
+        ast.Constant(value=Ellipsis) if d is not None else None for d in node.args.kw_defaults
+    ]
+    node.body = [ast.Expr(value=ast.Constant(value=Ellipsis))]
+    return ast.unparse(node)
+
+
+def _stubify_class(cls_node: ast.ClassDef) -> str:
+    bases_str = f"({', '.join(ast.unparse(b) for b in cls_node.bases)})" if cls_node.bases else ""
+    lines = [f"class {cls_node.name}{bases_str}:"]
+    members: List[str] = []
+    for item in cls_node.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            not item.name.startswith("_") or item.name in ("__init__", "__call__")
+        ):
+            for ln in _stubify_func(item).splitlines():
+                members.append(f"    {ln}")
+        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and not item.target.id.startswith("_"):
+            members.append(f"    {item.target.id}: {ast.unparse(item.annotation)}")
+    if not members:
+        members.append("    ...")
+    return "\n".join(lines + members)
+
+
+def _extract_native_parent_stubs(parent_py: Path) -> Tuple[List[str], List[str], Set[str]]:
+    try:
+        tree = ast.parse(parent_py.read_text(encoding="utf-8"), filename=str(parent_py))
+    except (SyntaxError, OSError):
+        return [], [], set()
+    imports: List[str] = []
+    decls: List[str] = []
+    native_names: Set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            kept = [a for a in stmt.names if not (a.asname and a.asname.startswith("_")) and not a.name.endswith("_components")]
+            if kept:
+                imports.append(ast.unparse(ast.Import(names=kept)))
+        elif isinstance(stmt, ast.ImportFrom):
+            mod = stmt.module or ""
+            if mod == "__future__" or mod.endswith("_components") or mod.endswith("router"):
+                continue
+            kept = [a for a in stmt.names if not (a.asname and a.asname.startswith("_"))]
+            if kept:
+                imports.append(ast.unparse(ast.ImportFrom(module=stmt.module, names=kept, level=stmt.level)))
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not stmt.name.startswith("_") and stmt.name not in _SKIP_NATIVE_STUB_NAMES:
+                native_names.add(stmt.name)
+                decls.append(_stubify_func(stmt))
+        elif isinstance(stmt, ast.ClassDef):
+            if not stmt.name.startswith("_"):
+                native_names.add(stmt.name)
+                decls.append(_stubify_class(stmt))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            if not name.startswith("_") and name not in _SKIP_NATIVE_STUB_NAMES:
+                native_names.add(name)
+                decls.append(f"{name}: {ast.unparse(stmt.annotation)}")
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and not tgt.id.startswith("_") and tgt.id not in _SKIP_NATIVE_STUB_NAMES:
+                    native_names.add(tgt.id)
+                    inferred = "Any"
+                    if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
+                        inferred = stmt.value.func.id
+                    decls.append(f"{tgt.id}: {inferred}")
+    return imports, decls, native_names
 
 
 def _scan_directory_tree(
@@ -266,6 +343,26 @@ class ComponentRouter:
             except Exception:
                 pass
 
+    def _write_merged_parent_stub(self, parent_py: Path, parent_pyi: Path) -> None:
+        imports, decls, native_names = _extract_native_parent_stubs(parent_py)
+        comp_exports = sorted(s for s in self.symbol_to_module.keys() if s not in native_names)
+        lines = [
+            "# AUTO-GENERATED MERGED PARENT ORCHESTRATOR STUB (RCTI v3.0) — DO NOT EDIT",
+            "from __future__ import annotations",
+            "from typing import Any",
+        ]
+        for imp in imports:
+            if imp != "from typing import Any":
+                lines.append(imp)
+        if comp_exports:
+            lines.append(f"from .{self.pkg_dir.name} import {', '.join(f'{s} as {s}' for s in comp_exports)}")
+        lines.append("")
+        if decls:
+            lines.extend(decls)
+            lines.append("")
+        lines.extend([f"__all__ = {sorted(native_names | set(comp_exports))!r}", ""])
+        _atomic_write_if_changed(parent_pyi, "\n".join(lines))
+
     def _write_stubs(self) -> None:
         lines = [
             "# AUTO-GENERATED BY nex-init (RCTI v3.0) — DO NOT EDIT",
@@ -284,6 +381,11 @@ class ComponentRouter:
         all_list = sorted(set(self.symbol_to_module.keys()) | self.submodules | {"get_interface_hashes"})
         lines.extend(["", "def get_interface_hashes() -> dict[str, str]: ...", f"__all__ = {all_list!r}", ""])
         _atomic_write_if_changed(self.stub_file, "\n".join(lines))
+        if self.pkg_dir.name.endswith("_components"):
+            parent_stem = self.pkg_dir.name[:-len("_components")]
+            parent_py = self.pkg_dir.parent / f"{parent_stem}.py"
+            if parent_py.is_file():
+                self._write_merged_parent_stub(parent_py, self.pkg_dir.parent / f"{parent_stem}.pyi")
 
     def refresh(self) -> None:
         self.symbol_to_module.clear()

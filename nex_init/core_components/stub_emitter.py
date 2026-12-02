@@ -1,6 +1,5 @@
 """
-stub_emitter.py - Materializer for Canonical 8-Line Routers and Type Stubs.
-Tightened with atomic fsync replace and safe relative package naming.
+stub_emitter.py - Materializer for Canonical 8-Line Routers, Type Stubs, and RCTI Ceiling Audits.
 """
 from __future__ import annotations
 
@@ -8,12 +7,15 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
-from typing import Tuple
+from typing import List, Tuple
 
 from nex_init.core_components.ast_analyzer import (
     find_component_directories,
     find_tier1_packages,
+    inspect_parent_file_needs_proxy,
 )
+
+ORCHESTRATOR_MAX_LOC = 150
 
 TIER1_INIT_TEMPLATE = """from __future__ import annotations
 
@@ -60,12 +62,27 @@ def _atomic_write_if_changed(target: Path, content: str) -> bool:
         raise
 
 
+def audit_orchestrator_ceilings(root_dir: Path) -> List[str]:
+    """Audits parent orchestrator shells for <= 150 LOC ceiling and install_parent_proxy wiring."""
+    violations: List[str] = []
+    for comp_dir in find_component_directories(root_dir):
+        parent_stem = comp_dir.name[:-len("_components")]
+        parent_py = comp_dir.parent / f"{parent_stem}.py"
+        if not parent_py.is_file():
+            continue
+        loc = len(parent_py.read_text(encoding="utf-8", errors="replace").splitlines())
+        if loc > ORCHESTRATOR_MAX_LOC:
+            violations.append(f"{parent_py}: {loc} LOC exceeds {ORCHESTRATOR_MAX_LOC} LOC orchestrator ceiling.")
+        if inspect_parent_file_needs_proxy(parent_py):
+            violations.append(f"{parent_py}: missing install_parent_proxy(...) dynamic binding.")
+    return violations
+
+
 def sync_workspace(root_dir: Path, check_only: bool = False) -> Tuple[int, int]:
     """Scans and materializes missing __init__.py files. Returns (drift_count, fixed_count)."""
     drift_count = 0
     fixed_count = 0
 
-    # 1. Synchronize Tier-2..10 Component Directories (*_components/)
     for comp_dir in find_component_directories(root_dir):
         init_file = comp_dir / "__init__.py"
         needs_write = False
@@ -81,11 +98,9 @@ def sync_workspace(root_dir: Path, check_only: bool = False) -> Tuple[int, int]:
 
         if needs_write:
             drift_count += 1
-            if not check_only:
-                if _atomic_write_if_changed(init_file, COMPONENT_INIT_TEMPLATE):
-                    fixed_count += 1
+            if not check_only and _atomic_write_if_changed(init_file, COMPONENT_INIT_TEMPLATE):
+                fixed_count += 1
 
-    # 2. Synchronize Package Parents
     for t1_dir in find_tier1_packages(root_dir):
         init_file = t1_dir / "__init__.py"
         needs_write = False
@@ -94,7 +109,6 @@ def sync_workspace(root_dir: Path, check_only: bool = False) -> Tuple[int, int]:
         else:
             try:
                 txt = init_file.read_text(encoding="utf-8")
-                # Do not overwrite if package already has custom initialization logic
                 if "install_tier1_router" not in txt and "install_component_router" not in txt:
                     needs_write = False
             except OSError:
@@ -102,8 +116,7 @@ def sync_workspace(root_dir: Path, check_only: bool = False) -> Tuple[int, int]:
 
         if needs_write:
             drift_count += 1
-            if not check_only:
-                if _atomic_write_if_changed(init_file, TIER1_INIT_TEMPLATE):
-                    fixed_count += 1
+            if not check_only and _atomic_write_if_changed(init_file, TIER1_INIT_TEMPLATE):
+                fixed_count += 1
 
     return drift_count, fixed_count

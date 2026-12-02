@@ -31,8 +31,9 @@ parent_components/            # Implementation subtree
 ## II. The `nex-init` Solution: Dual-Plane Architecture
 
 `nex-init` operates as a dual-plane engine:
-* **The Runtime Router (`nex_init.router`):** Stdlib-only, non-executing dynamic proxy exposing public symbols lazily on attribute access with $O(1)$ stat-digest caching (`__pycache__/_rcti_v3_*.json`).
-* **The AST Materializer (`nex-init sync` / `watch`):** Discovers all `*_components/` directories and auto-generates SHA-256-gated 8-line routers alongside merged `.pyi` typing stubs.
+* **The Runtime Router (`nex_init.router`):** Stdlib-only, non-executing dynamic proxy exposing public symbols lazily on attribute access with `O(1)` stat-digest caching (`__pycache__/_rcti_v3_*.json`), Nuitka `--standalone` fallback (`pkgutil.iter_modules`), and `invalidate_rcti_caches()` for SAGA rollbacks.
+* **The AST Materializer (`nex-init sync` / `watch`):** Discovers all `*_components/` directories and auto-generates SHA-256-gated 8-line routers alongside `__init__.pyi` AND AST-merged `../<parent>.pyi` typing stubs.
+
 
 ---
 
@@ -47,6 +48,9 @@ uv pip install -e ".[watch]"
 Scan the entire repository, ignore polyglot noise (`node_modules`, `target`, `.next`, Nix `result*`), and generate all missing routers and `.pyi` stubs:
 ```bash
 nex-init sync .
+
+# CI audit mode (enforces <= 150 LOC orchestrator ceiling & proxy bindings):
+nex-init sync . --check --strict
 ```
 
 ### 2. Zero-Touch Watch Mode
