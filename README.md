@@ -4,7 +4,7 @@
 
 `nex-init` eliminates manual `__init__.py` boilerplate, brittle static barrel imports, and IDE static type-checker blindness across deeply nested Python architectures ($\text{depth} \le 10$).
 
-Powered by PEP 562 dynamic module proxies, non-executing AST analysis, and $O(1)$ SIMD stat-digest caching.
+Powered by PEP 562 dynamic module proxies, non-executing AST analysis, and $O(1)$ stat-digest caching.
 
 ---
 
@@ -31,26 +31,33 @@ parent_components/            # Implementation subtree
 ## II. The `nex-init` Solution: Dual-Plane Architecture
 
 `nex-init` operates as a dual-plane engine:
-* **The Runtime Router (`nex_init.router`):** Stdlib-only, non-executing dynamic proxy exposing public symbols lazily on attribute access with `O(1)` stat-digest caching (`__pycache__/_rcti_v3_*.json`), Nuitka `--standalone` fallback (`pkgutil.iter_modules`), and `invalidate_rcti_caches()` for SAGA rollbacks.
-* **The AST Materializer (`nex-init sync` / `watch`):** Discovers all `*_components/` directories and auto-generates SHA-256-gated 8-line routers alongside `__init__.pyi` AND AST-merged `../<parent>.pyi` typing stubs.
-
+* **The Runtime Router (`nex_init.router`):** Stdlib-only, non-executing dynamic proxy exposing classes, functions, typing aliases, `try/except` capability flags, and module-level lowercase re-export bindings (`sym = _mod.sym`) lazily on attribute access with $O(1)$ stat-digest caching (`__pycache__/_rcti_v3_*.json`), Nuitka `--standalone` fallback (`pkgutil.iter_modules`), and `invalidate_rcti_caches()` for SAGA rollbacks.
+* **The AST Materializer (`nex-init sync` / `watch`):** Discovers all `*_components/` directories (including direct `nex-init sync path/to/foo_components` targets) and Tier-1 packages, auto-generating SHA-256-gated 8-line routers alongside `__init__.pyi` AND `ruff`-clean AST-merged `../<parent>.pyi` typing stubs.
+* **Unified `.pyi` & Exclusion Parity:** `nex-init sync --check --strict` verifies both `__init__.py` and `.pyi` stubs identically to `nex-trace --audit-rcti`, and automatically skips `.gitignore` entries, `[tool.pytest.ini_options].norecursedirs`, `[tool.nex-init].exclude` / `[tool.nex-trace].exclude`, and nested standalone projects (`pyproject.toml` / `Cargo.toml`) unless `--include-nested` is passed.
 
 ---
 
 ## III. Installation & Quickstart
 
 ```bash
-# Inside your active Nix / uv environment:
-uv pip install -e ".[watch]"
+pip install nex-init
+# Or with watchfiles daemon support:
+pip install "nex-init[watch]"
 ```
 
 ### 1. Workspace Synchronization
-Scan the entire repository, ignore polyglot noise (`node_modules`, `target`, `.next`, Nix `result*`), and generate all missing routers and `.pyi` stubs:
+Scan the repository, prune polyglot noise and nested standalone outputs, and materialize all missing/drifted routers and `.pyi` stubs:
 ```bash
 nex-init sync .
 
-# CI audit mode (enforces <= 150 LOC orchestrator ceiling & proxy bindings):
+# Direct sync on a single component directory:
+nex-init sync pkg/service_components
+
+# CI audit mode (verifies __init__.py, __init__.pyi, <parent>.pyi, <=150 LOC & proxy bindings):
 nex-init sync . --check --strict
+
+# Custom exclusions or nested monorepo inclusion:
+nex-init sync . --exclude artifacts tmp_gen --include-nested
 ```
 
 ### 2. Zero-Touch Watch Mode
@@ -58,7 +65,7 @@ Start the sub-millisecond background daemon:
 ```bash
 nex-init watch .
 ```
-The instant you type `mkdir service_components` and add `worker.py`, `nex-init` writes the canonical router and stubs in $< 2\text{ms}$.
+The instant you create `service_components/worker.py`, `nex-init` writes the canonical router and `.pyi` stubs in $< 2\text{ms}$.
 
 ---
 

@@ -1,19 +1,14 @@
-"""
-stub_emitter.py - Materializer for Canonical 8-Line Routers, Type Stubs, and RCTI Ceiling Audits.
-"""
+"""stub_emitter.py - Materializer for Canonical 8-Line Routers, .pyi Type Stubs, and RCTI Ceiling Audits."""
 from __future__ import annotations
 
 import hashlib
 import os
 import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Sequence, Tuple
 
-from nex_init.core_components.ast_analyzer import (
-    find_component_directories,
-    find_tier1_packages,
-    inspect_parent_file_needs_proxy,
-)
+from nex_init.core_components.ast_analyzer import find_component_directories, find_tier1_packages, inspect_parent_file_needs_proxy
+from nex_init.router import render_component_stub, render_merged_parent_stub, render_tier1_stub
 
 ORCHESTRATOR_MAX_LOC = 150
 
@@ -62,12 +57,22 @@ def _atomic_write_if_changed(target: Path, content: str) -> bool:
         raise
 
 
-def audit_orchestrator_ceilings(root_dir: Path) -> List[str]:
-    """Audits parent orchestrator shells for <= 150 LOC ceiling and install_parent_proxy wiring."""
+def _apply_sync(target: Path, expected: str, check_only: bool) -> Tuple[int, int]:
+    if target.is_file():
+        try:
+            if hashlib.sha256(target.read_bytes()).hexdigest() == hashlib.sha256(expected.encode("utf-8")).hexdigest():
+                return 0, 0
+        except OSError:
+            pass
+    if check_only:
+        return 1, 0
+    return 1, (1 if _atomic_write_if_changed(target, expected) else 0)
+
+
+def audit_orchestrator_ceilings(root_dir: Path, extra_excludes: Sequence[str] = (), include_nested: bool = False) -> List[str]:
     violations: List[str] = []
-    for comp_dir in find_component_directories(root_dir):
-        parent_stem = comp_dir.name[:-len("_components")]
-        parent_py = comp_dir.parent / f"{parent_stem}.py"
+    for comp_dir in find_component_directories(root_dir, extra_excludes=extra_excludes, include_nested=include_nested):
+        parent_py = comp_dir.parent / f"{comp_dir.name[:-len('_components')]}.py"
         if not parent_py.is_file():
             continue
         loc = len(parent_py.read_text(encoding="utf-8", errors="replace").splitlines())
@@ -78,45 +83,39 @@ def audit_orchestrator_ceilings(root_dir: Path) -> List[str]:
     return violations
 
 
-def sync_workspace(root_dir: Path, check_only: bool = False) -> Tuple[int, int]:
-    """Scans and materializes missing __init__.py files. Returns (drift_count, fixed_count)."""
+def sync_workspace(root_dir: Path, check_only: bool = False, extra_excludes: Sequence[str] = (), include_nested: bool = False) -> Tuple[int, int]:
     drift_count = 0
     fixed_count = 0
 
-    for comp_dir in find_component_directories(root_dir):
+    for comp_dir in find_component_directories(root_dir, extra_excludes=extra_excludes, include_nested=include_nested):
         init_file = comp_dir / "__init__.py"
-        needs_write = False
-        if not init_file.is_file():
-            needs_write = True
-        else:
-            try:
-                txt = init_file.read_text(encoding="utf-8")
-                if "install_component_router" not in txt:
-                    needs_write = True
-            except OSError:
-                needs_write = True
-
-        if needs_write:
+        if not init_file.is_file() or "install_component_router" not in init_file.read_text(encoding="utf-8", errors="replace"):
             drift_count += 1
             if not check_only and _atomic_write_if_changed(init_file, COMPONENT_INIT_TEMPLATE):
                 fixed_count += 1
+        d, f = _apply_sync(comp_dir / "__init__.pyi", render_component_stub(comp_dir, pkg_name=comp_dir.name), check_only)
+        drift_count += d
+        fixed_count += f
+        parent_stem = comp_dir.name[:-len("_components")]
+        parent_py = comp_dir.parent / f"{parent_stem}.py"
+        if parent_py.is_file():
+            d, f = _apply_sync(comp_dir.parent / f"{parent_stem}.pyi", render_merged_parent_stub(comp_dir, parent_py, pkg_name=comp_dir.name), check_only)
+            drift_count += d
+            fixed_count += f
 
-    for t1_dir in find_tier1_packages(root_dir):
+    for t1_dir in find_tier1_packages(root_dir, extra_excludes=extra_excludes, include_nested=include_nested):
         init_file = t1_dir / "__init__.py"
-        needs_write = False
         if not init_file.is_file():
-            needs_write = True
-        else:
-            try:
-                txt = init_file.read_text(encoding="utf-8")
-                if "install_tier1_router" not in txt and "install_component_router" not in txt:
-                    needs_write = False
-            except OSError:
-                needs_write = True
-
-        if needs_write:
             drift_count += 1
             if not check_only and _atomic_write_if_changed(init_file, TIER1_INIT_TEMPLATE):
                 fixed_count += 1
+            uses_router = True
+        else:
+            txt = init_file.read_text(encoding="utf-8", errors="replace")
+            uses_router = ("install_tier1_router" in txt) or ("install_component_router" in txt)
+        if uses_router:
+            d, f = _apply_sync(t1_dir / "__init__.pyi", render_tier1_stub(t1_dir, pkg_name=t1_dir.name), check_only)
+            drift_count += d
+            fixed_count += f
 
     return drift_count, fixed_count
