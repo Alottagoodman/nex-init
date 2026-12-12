@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MAX_NESTING_DEPTH = 10
+_INDEX_SCHEMA_VERSION = 2
 _UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _EXTRA_PUBLIC_IDENTIFIERS: Set[str] = {"logger", "client"}
 _SKIP_NATIVE_STUB_NAMES: Set[str] = {"__getattr__", "__dir__", "__all__"}
@@ -224,7 +225,7 @@ def _extract_native_parent_stubs(parent_py: Path) -> Tuple[List[str], List[str],
 
 
 def _scan_directory_tree(
-    root_dir: Path, root_pkg_name: str, max_depth: int, skip_flat_stems: Set[str] = frozenset(),
+    root_dir: Path, root_pkg_name: str, max_depth: int, skip_flat_stems: Set[str] = frozenset(), skip_run_prefix: bool = False,
 ) -> Tuple[List[Tuple[str, str]], Set[str], List[str], Dict[str, str]]:
     visited: Set[Path] = set()
     top_submodules: Set[str] = set()
@@ -249,7 +250,7 @@ def _scan_directory_tree(
             if depth == 1:
                 top_submodules.add(py_file.stem)
                 top_hashes[py_file.stem] = sig_hash
-            promote = not (depth == 1 and (py_file.stem in skip_flat_stems or py_file.stem.startswith("run_")))
+            promote = not (depth == 1 and (py_file.stem in skip_flat_stems or (skip_run_prefix and py_file.stem.startswith("run_"))))
             if promote:
                 collected.extend((sym, mod_path) for sym in syms)
             owned_sub = cur_dir / f"{py_file.stem}_components"
@@ -381,7 +382,7 @@ def render_merged_parent_stub(comp_dir: Path, parent_py: Path, pkg_name: Optiona
 
 def render_tier1_stub(pkg_dir: Path, pkg_name: Optional[str] = None, max_depth: int = MAX_NESTING_DEPTH) -> str:
     name = pkg_name or pkg_dir.name
-    pairs, subs, _, _ = _scan_directory_tree(pkg_dir, name, max_depth, skip_flat_stems=_TIER1_SKIP_FLAT_MODULES)
+    pairs, subs, _, _ = _scan_directory_tree(pkg_dir, name, max_depth, skip_flat_stems=_TIER1_SKIP_FLAT_MODULES, skip_run_prefix=True)
     return format_tier1_stub_text(name, sorted(subs), _dedupe_symbol_pairs(pairs)[0])
 
 
@@ -452,7 +453,7 @@ class ComponentRouter:
         if self.cache_file.is_file():
             try:
                 cached = json.loads(self.cache_file.read_text(encoding="utf-8"))
-                if cached.get("stat_digest") == self.stat_digest and cached.get("pkg_name") == self.pkg_name:
+                if cached.get("schema_version") == _INDEX_SCHEMA_VERSION and cached.get("stat_digest") == self.stat_digest and cached.get("pkg_name") == self.pkg_name:
                     self.symbol_to_module.update(cached["symbol_to_module"])
                     self.ambiguous_symbols.update(cached["ambiguous_symbols"])
                     self.interface_hashes.update(cached["interface_hashes"])
@@ -480,7 +481,7 @@ class ComponentRouter:
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             self.cache_file.write_text(json.dumps({
-                "pkg_name": self.pkg_name, "stat_digest": self.stat_digest, "symbol_to_module": self.symbol_to_module,
+                "schema_version": _INDEX_SCHEMA_VERSION, "pkg_name": self.pkg_name, "stat_digest": self.stat_digest, "symbol_to_module": self.symbol_to_module,
                 "ambiguous_symbols": self.ambiguous_symbols, "interface_hashes": self.interface_hashes,
                 "submodules": sorted(self.submodules), "subpackages": self.subpackages,
             }, indent=2), encoding="utf-8")
@@ -560,7 +561,7 @@ class Tier1PackageRouter:
         if self.cache_file.is_file():
             try:
                 cached = json.loads(self.cache_file.read_text(encoding="utf-8"))
-                if cached.get("stat_digest") == self.stat_digest and cached.get("pkg_name") == self.pkg_name:
+                if cached.get("schema_version") == _INDEX_SCHEMA_VERSION and cached.get("stat_digest") == self.stat_digest and cached.get("pkg_name") == self.pkg_name:
                     self.top_modules.extend(cached["top_modules"])
                     self.symbol_to_module.update(cached["symbol_to_module"])
                     self.ambiguous_symbols.update(cached["ambiguous_symbols"])
@@ -574,7 +575,7 @@ class Tier1PackageRouter:
             for p in self.pkg_dir.iterdir()
         )
         if has_sources:
-            pairs, subs, _, _ = _scan_directory_tree(self.pkg_dir, self.pkg_name, self.max_depth, skip_flat_stems=_TIER1_SKIP_FLAT_MODULES)
+            pairs, subs, _, _ = _scan_directory_tree(self.pkg_dir, self.pkg_name, self.max_depth, skip_flat_stems=_TIER1_SKIP_FLAT_MODULES, skip_run_prefix=True)
             self.top_modules = sorted(subs)
             for sym, mod_path in pairs:
                 self._register_symbol(sym, mod_path)
@@ -593,7 +594,7 @@ class Tier1PackageRouter:
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             self.cache_file.write_text(json.dumps({
-                "pkg_name": self.pkg_name, "stat_digest": self.stat_digest, "top_modules": self.top_modules,
+                "schema_version": _INDEX_SCHEMA_VERSION, "pkg_name": self.pkg_name, "stat_digest": self.stat_digest, "top_modules": self.top_modules,
                 "symbol_to_module": self.symbol_to_module, "ambiguous_symbols": self.ambiguous_symbols,
             }, indent=2), encoding="utf-8")
         except OSError:

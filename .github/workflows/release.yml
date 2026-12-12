@@ -30,6 +30,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify tag matches pyproject.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          python3 - << 'PY'
+          import os, tomllib
+          from pathlib import Path
+          ver = tomllib.loads(Path('pyproject.toml').read_text())['project']['version']
+          tag = os.environ['GITHUB_REF_NAME'].lstrip('v')
+          assert ver == tag, f'Tag {tag!r} != pyproject.toml {ver!r}'
+          PY
+
+      - name: Run unit tests & RCTI self-check
+        run: |
+          PYTHONPATH=. uv run --no-project python -m unittest discover -s tests -t . -v
+          PYTHONPATH=. uv run --no-project python -m nex_init.cli sync . --check --strict
+
       - name: Build universal distribution packages
         run: |
           uv build --out-dir dist/
